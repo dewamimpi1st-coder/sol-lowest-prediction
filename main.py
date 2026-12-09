@@ -46,6 +46,44 @@ FETCH_TIMEOUT_SECONDS = 5
 OUTPUT_FILENAME = "entry.txt"
 
 
+def _extract_price_values(prices):
+    """Collect the price numbers out of a CoinGecko chart body.
+
+    Walks the raw [timestamp, price] pairs with an index loop and keeps
+    only the well-formed ones, so a stray entry cannot break the run.
+    """
+    values = []
+    index = 0
+    while index < len(prices):
+        point = prices[index]
+        index += 1
+        if not isinstance(point, list):
+            continue
+        if len(point) < 2:
+            continue
+        values.append(float(point[1]))
+    return values
+
+
+def _range_extremes(values):
+    """Find the highest and lowest price in a list, by hand.
+
+    A plain index loop keeps the scan explicit: one pass, two running
+    extremes, no builtin hiding the comparison.
+    """
+    highest = values[0]
+    lowest = values[0]
+    index = 1
+    while index < len(values):
+        value = values[index]
+        index += 1
+        if value > highest:
+            highest = value
+        if value < lowest:
+            lowest = value
+    return highest, lowest
+
+
 def fetch_live_snapshot():
     """Pull the last 24 hours of SOL prices from CoinGecko.
 
@@ -64,33 +102,54 @@ def fetch_live_snapshot():
         return None
 
     prices = body.get("prices")
-    if not isinstance(prices, list) or len(prices) < 2:
+    if not isinstance(prices, list):
+        return None
+    if len(prices) < 2:
         return None
 
-    values = []
-    for point in prices:
-        if isinstance(point, list) and len(point) >= 2:
-            values.append(float(point[1]))
+    values = _extract_price_values(prices)
     if len(values) < 2:
         return None
 
     first = values[0]
-    last = values[-1]
-    highest = values[0]
-    lowest = values[0]
-    for value in values:
-        if value > highest:
-            highest = value
-        if value < lowest:
-            lowest = value
+    last = values[len(values) - 1]
+    highest, lowest = _range_extremes(values)
 
-    change_pct = (last / first - 1.0) * 100.0
-    return {
-        "price": last,
-        "high_24h": highest,
-        "low_24h": lowest,
-        "change_24h_pct": change_pct,
-    }
+    ratio = last / first
+    change_pct = ratio - 1.0
+    change_pct = change_pct * 100.0
+    snapshot = {}
+    snapshot["price"] = last
+    snapshot["high_24h"] = highest
+    snapshot["low_24h"] = lowest
+    snapshot["change_24h_pct"] = change_pct
+    return snapshot
+
+
+def _day_range(snapshot):
+    """The day's high-minus-low span, with a small fallback scale.
+
+    When the recorded high and low are equal (or inverted) the span
+    would be zero, so a 2% slice of the current price stands in.
+    """
+    span = snapshot["high_24h"] - snapshot["low_24h"]
+    if span > 0:
+        return span
+    fallback = abs(snapshot["price"])
+    fallback = fallback * 0.02
+    return fallback
+
+
+def _extension_factor(change_pct):
+    """How far below the day's low the call reaches, as a share of range.
+
+    A down day extends the slide, a flat or up day only retests.
+    """
+    if change_pct < 0:
+        factor = 0.40
+    else:
+        factor = 0.15
+    return factor
 
 
 def predict_low(snapshot):
@@ -100,31 +159,63 @@ def predict_low(snapshot):
     below the day's low by 40% of the range. A flat or up day only
     retests: 15% of the range below the day's low.
     """
-    day_range = snapshot["high_24h"] - snapshot["low_24h"]
-    if day_range <= 0:
-        day_range = abs(snapshot["price"]) * 0.02
-    if snapshot["change_24h_pct"] < 0:
-        extension = 0.40 * day_range
-    else:
-        extension = 0.15 * day_range
+    day_range = _day_range(snapshot)
+    factor = _extension_factor(snapshot["change_24h_pct"])
+    extension = factor * day_range
     predicted = snapshot["low_24h"] - extension
-    return round(predicted, 2)
+    predicted = round(predicted, 2)
+    return predicted
+
+
+def _reason_text(low, change):
+    """The reason half of the line: level broken, and the day's move."""
+    if change >= 0:
+        verb = "retests"
+        move = "climb fades"
+        change_text = "+{:.1f}".format(change)
+    else:
+        verb = "breaks"
+        move = "slide extends"
+        change_text = "{:.1f}".format(change)
+    reason = verb + " the $"
+    reason = reason + "{:.2f}".format(low)
+    reason = reason + " low as the "
+    reason = reason + change_text
+    reason = reason + "% "
+    reason = reason + move
+    return reason
 
 
 def build_line(snapshot, predicted):
     """Format the one-line call: one exact price plus a concrete reason."""
-    low = snapshot["low_24h"]
-    change = snapshot["change_24h_pct"]
-    if change < 0:
-        reason = (
-            "breaks the ${:.2f} low as the {:.1f}% slide extends".format(low, change)
-        )
-    else:
-        reason = "retests the ${:.2f} low as the +{:.1f}% climb fades".format(
-            low, change
-        )
-    line = "SOL bottoms at ${:.2f} in the next 24h \u2014 {}".format(predicted, reason)
+    reason = _reason_text(snapshot["low_24h"], snapshot["change_24h_pct"])
+    line = "SOL bottoms at $"
+    line = line + "{:.2f}".format(predicted)
+    line = line + " in the next 24h \u2014 "
+    line = line + reason
     return line
+
+
+def _probe_writable(path):
+    """Check whether a file can be created at path, then clean up.
+
+    Returns True when the probe write worked, False on any OS error.
+    """
+    probe = path + ".probe"
+    try:
+        handle = open(probe, "w", encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        handle.write("ok")
+        handle.close()
+    except OSError:
+        return False
+    try:
+        os.remove(probe)
+    except OSError:
+        pass
+    return True
 
 
 def output_path():
@@ -136,26 +227,44 @@ def output_path():
     preferred = os.path.join(os.sep + "output", OUTPUT_FILENAME)
     try:
         os.makedirs(os.path.dirname(preferred), exist_ok=True)
-        probe = preferred + ".probe"
-        with open(probe, "w", encoding="utf-8") as handle:
-            handle.write("ok")
-        os.remove(probe)
-        return preferred
     except OSError:
-        local_dir = os.path.join(os.getcwd(), "output")
-        os.makedirs(local_dir, exist_ok=True)
-        return os.path.join(local_dir, OUTPUT_FILENAME)
+        preferred = None
+    if preferred is not None:
+        if _probe_writable(preferred):
+            return preferred
+    local_dir = os.path.join(os.getcwd(), "output")
+    os.makedirs(local_dir, exist_ok=True)
+    return os.path.join(local_dir, OUTPUT_FILENAME)
+
+
+def _resolve_snapshot():
+    """The market snapshot to predict from: live when reachable.
+
+    Falls back to the build-time reference snapshot when the live
+    fetch fails, so a run without network still calls a real number.
+    """
+    snapshot = fetch_live_snapshot()
+    if snapshot is not None:
+        return snapshot
+    return dict(REFERENCE)
+
+
+def _write_line(path, line):
+    """Write the one-line call to path, with a trailing newline."""
+    handle = open(path, "w", encoding="utf-8")
+    try:
+        handle.write(line)
+        handle.write("\n")
+    finally:
+        handle.close()
 
 
 def main():
-    snapshot = fetch_live_snapshot()
-    if snapshot is None:
-        snapshot = dict(REFERENCE)
+    snapshot = _resolve_snapshot()
     predicted = predict_low(snapshot)
     line = build_line(snapshot, predicted)
     path = output_path()
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(line + "\n")
+    _write_line(path, line)
     print(line)
     return 0
 
